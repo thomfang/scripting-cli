@@ -1,8 +1,14 @@
 import { FSWatcher } from 'chokidar';
 import { Socket } from 'socket.io';
-import { globalDtsFileName, scriptingDtsFileName } from './const';
 import { ResolvedConfig } from './types';
 import { SkillSyncController } from './skill_sync';
+interface ScriptSyncRequest {
+    scriptName: string;
+    'global.d.ts'?: string;
+    'scripting.d.ts'?: string;
+    extraDtsFiles?: Record<string, string>;
+    reuseTypes?: boolean;
+}
 export declare class Controller {
     readonly workspace: string;
     private static instances;
@@ -12,27 +18,27 @@ export declare class Controller {
     private pendingAgentChanges;
     private sendChange;
     readonly skillSync: SkillSyncController;
+    private catalog;
+    private catalogRevision;
+    private declarations?;
+    private startingWatcher?;
     watcher: FSWatcher | null;
     scriptName: string | null;
     socket: Socket | null;
     config: ResolvedConfig;
     constructor(socket: Socket, config: ResolvedConfig);
-    createWatcher(scriptName: string, ignoreInitial?: boolean): void;
-    handleSyncScriptFromClient: (data: {
-        [globalDtsFileName]: string;
-        [scriptingDtsFileName]: string;
-        extraDtsFiles?: Record<string, string>;
-        scriptName: string;
+    private sendScriptCatalog;
+    private syncTypes;
+    createWatcher(scriptName: string, ignoreInitial?: boolean): FSWatcher;
+    handleSyncScriptFromClient: (data: ScriptSyncRequest & {
+        createOnly?: boolean;
         scriptFiles: Record<string, string>;
     }, ack: (result: {
         error?: string;
         success?: boolean;
     }) => void) => Promise<void>;
-    handleSyncScriptFromServer: (data: {
-        "global.d.ts": string;
-        "scripting.d.ts": string;
-        extraDtsFiles?: Record<string, string>;
-        scriptName: string;
+    handleSyncScriptFromServer: (data: ScriptSyncRequest & {
+        watchBeforeRead?: boolean;
     }, ack: (result: {
         error?: string;
         scriptFiles?: Record<string, {
@@ -74,3 +80,4 @@ export declare class Controller {
         filePath?: string;
     }) => void) => Promise<void>;
 }
+export {};

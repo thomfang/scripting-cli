@@ -63,7 +63,9 @@ Once the service is running, open the **Scripting app** and connect to the local
 
 ### 4. Debug and Synchronize Your Code
 
-After connecting, select the script you want to debug. The Scripting app will automatically sync the script’s code with your working directory.
+On iOS and macOS, choose **Script → App** to send a local script to the workspace, or **Script → Server** to search `scripts/`. Choose **Import and Debug** for a server-only script. Its directory name must match the name in `script.json` and its entry file must be present. If both sides have the script, choose which copy to use before syncing.
+
+The server list updates when folders are added, renamed or removed. Use **Refresh** to rescan. Older CLI versions provide a snapshot on connection. Reconnect to refresh that snapshot. Older app versions can still sync from the local script list.
 
 ### 5. Real-Time Code Synchronization
 

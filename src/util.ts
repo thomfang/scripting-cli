@@ -189,13 +189,7 @@ export async function writeDtsFiles(files: Record<string, string>, workspace = p
       }
       const filePath = path.join(workspace, 'dts', filename);
       ensureDirectoryExistence(filePath);
-      await
-        fs
-          .promises
-          .writeFile(filePath, content)
-          .catch((err) => {
-            console.log(chalk.red(`Error writing file: ${err}`));
-          });
+      await fs.promises.writeFile(filePath, content);
     })
   );
 }

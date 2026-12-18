@@ -197,12 +197,7 @@ async function writeDtsFiles(files, workspace = process.cwd()) {
         }
         const filePath = path_1.default.join(workspace, 'dts', filename);
         ensureDirectoryExistence(filePath);
-        await fs_1.default
-            .promises
-            .writeFile(filePath, content)
-            .catch((err) => {
-            console.log(chalk_1.default.red(`Error writing file: ${err}`));
-        });
+        await fs_1.default.promises.writeFile(filePath, content);
     }));
 }
 function getRelativePath(from, to) {

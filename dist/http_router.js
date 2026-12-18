@@ -90,7 +90,7 @@ const getFileData = (req, res) => {
         console.log(chalk_1.default.red(`Socket not found: ${socketId}`));
     }
     if (!scriptName || !relativePath) {
-        res.json({
+        res.status(400).json({
             error: "Missing parameters: scriptName or relativePath."
         });
         return;
@@ -98,7 +98,7 @@ const getFileData = (req, res) => {
     const ctrl = controller_1.Controller.get(socketId);
     if (!ctrl) {
         console.log(chalk_1.default.red(`Socket not found: ${socketId}`));
-        res.json({
+        res.status(400).json({
             error: "Socket not found."
         });
         return;

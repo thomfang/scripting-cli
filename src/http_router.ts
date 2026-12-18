@@ -103,7 +103,7 @@ const getFileData: express.RequestHandler = (req, res) => {
   }
 
   if (!scriptName || !relativePath) {
-    res.json({
+    res.status(400).json({
       error: "Missing parameters: scriptName or relativePath."
     });
     return;
@@ -112,7 +112,7 @@ const getFileData: express.RequestHandler = (req, res) => {
   const ctrl = Controller.get(socketId);
   if (!ctrl) {
     console.log(chalk.red(`Socket not found: ${socketId}`));
-    res.json({
+    res.status(400).json({
       error: "Socket not found."
     });
     return;

@@ -3,6 +3,8 @@ import chokidar, { FSWatcher } from 'chokidar';
 import { Socket } from 'socket.io';
 import { ensureDirectoryExistence, getRelativePath, getScriptPath, isBinaryFile, isIgnoredPath, md5, writeDtsFiles } from './util';
 import fs from 'fs';
+import { isUtf8 } from 'node:buffer';
+import { once } from 'node:events';
 import chalk from 'chalk';
 import path from 'path';
 import { globalDtsFileName, scriptingDtsFileName } from './const';
@@ -10,7 +12,23 @@ import { openFileInEditor } from './editors';
 import { ResolvedConfig } from './types';
 import { agentBroker } from './agent_broker';
 import { SkillSyncController } from './skill_sync';
-import { isAcknowledgedChange } from './agent_protocol';
+import { isAcknowledgedChange, validPackageName } from './agent_protocol';
+
+interface ScriptSyncRequest {
+  scriptName: string;
+  'global.d.ts'?: string;
+  'scripting.d.ts'?: string;
+  extraDtsFiles?: Record<string, string>;
+  reuseTypes?: boolean;
+}
+
+// The prefix probe keeps large binary assets out of memory. Check the rest
+// before decoding so a text header cannot turn binary bytes into U+FFFD.
+async function readScriptText(file: string): Promise<string | undefined> {
+  if (isBinaryFile(file)) return undefined;
+  const bytes = await fs.promises.readFile(file);
+  return !bytes.includes(0) && isUtf8(bytes) ? bytes.toString('utf8') : undefined;
+}
 
 export class Controller {
 
@@ -37,6 +55,10 @@ export class Controller {
   }
 
   readonly skillSync: SkillSyncController;
+  private catalog: FSWatcher;
+  private catalogRevision = 0;
+  private declarations?: Record<string, string>;
+  private startingWatcher?: AbortController;
   watcher: FSWatcher | null = null;
   scriptName: string | null = null;
   socket: Socket | null = null;
@@ -47,6 +69,7 @@ export class Controller {
     this.socket = socket;
     this.skillSync = new SkillSyncController(socket, process.cwd(), config.ignore, async () => {
       if (this.agentPauses) throw new Error('A desktop run is active.');
+      this.startingWatcher?.abort();
       await this.watcher?.close(); this.watcher = null; this.scriptName = null; this.pendingAgentChanges.clear();
     });
 
@@ -62,6 +85,7 @@ export class Controller {
         for(const [name,value] of Object.entries(files))if(fs.readFileSync(path.join(directory,name),'utf8')!==value)throw new Error('Type declarations were not written.');
       },
       switchScript: async script => {
+        this.startingWatcher?.abort();
         await this.watcher?.close();this.watcher=null;this.pendingAgentChanges.clear();
         this.scriptName=script;this.createWatcher(script,true);
       },
@@ -96,22 +120,51 @@ export class Controller {
 
     socket.on('disconnect', (reason) => {
       console.log(chalk.gray(`Client [${socket.id}] disconnected: ${reason}`));
+      this.startingWatcher?.abort();
       this.watcher?.close();
       void this.skillSync.close();
+      void this.catalog.close();
       this.watcher = null;
       this.scriptName = null;
       Controller.instances.delete(socket.id);
       socket.removeAllListeners();
     });
 
-    fs.promises.readdir(getScriptPath()).then((files) => {
-      const serverScriptNames = files.filter((filename) =>
-        fs.statSync(getScriptPath(filename)).isDirectory()
-        && !filename.startsWith('.')
-        && filename !== 'dts'
-      )
-      socket.emit("serverScripts", serverScriptNames);
-    })
+    const refresh = () => void this.sendScriptCatalog();
+    socket.on('refreshServerScripts', refresh);
+    this.catalog = chokidar.watch(getScriptPath(), { depth: 0, ignoreInitial: true, followSymlinks: false });
+    this.catalog.on('ready', refresh).on('addDir', refresh).on('unlinkDir', refresh)
+      .on('error', error => socket.emit('scriptCatalogError', String(error)));
+  }
+
+  private async sendScriptCatalog() {
+    const revision = ++this.catalogRevision;
+    try {
+      const directories = await fs.promises.readdir(getScriptPath(), { withFileTypes: true });
+      const names = directories.filter(item => item.isDirectory() && validPackageName(item.name)
+        && item.name !== 'dts' && item.name !== 'node_modules').map(item => item.name).sort();
+      // Legacy clients use only the name array, including folders without metadata.
+      if (revision === this.catalogRevision) this.socket?.emit('serverScripts', names, { version: 1 });
+    } catch (error) {
+      if (revision === this.catalogRevision) this.socket?.emit('scriptCatalogError', String(error));
+    }
+  }
+
+  private async syncTypes(data: ScriptSyncRequest) {
+    if (data.reuseTypes === true) {
+      if (!this.declarations) throw new Error('No type declarations for this connection.');
+    } else {
+      if (typeof data[globalDtsFileName] !== 'string' || typeof data[scriptingDtsFileName] !== 'string') {
+        throw new Error('Missing type declarations.');
+      }
+      this.declarations = {
+        ...(data.extraDtsFiles ?? {}),
+        [globalDtsFileName]: data[globalDtsFileName],
+        [scriptingDtsFileName]: data[scriptingDtsFileName],
+      };
+    }
+    // Other editors can share the workspace. Restore this connection's declarations.
+    await writeDtsFiles(this.declarations);
   }
 
   createWatcher(scriptName: string, ignoreInitial = false) {
@@ -123,40 +176,23 @@ export class Controller {
       ignoreInitial,
     });
 
-    const updateHandler = (filePath: string) => {
-      if (!isBinaryFile(filePath)) {
-        // send file content md5 hash to client
-        // const content = fs.readFileSync(filePath, 'utf-8');
-        fs.readFile(filePath, 'utf-8', (err, content) => {
-          if (err) {
-            console.log(chalk.red(`Error reading file: ${err}`));
-            return;
-          }
-          const hash = md5(content);
-          const relativePath = getRelativePath(scriptDir, filePath);
-          console.log(
-            `[${chalk.bold.blue(scriptName)}] File changed: [${hash}]${relativePath}`
-          )
-          this.sendChange('fileChange', {
-            scriptName,
-            filePath: relativePath,
-            hash,
-          });
-        });
-      } else {
-        // Other file types, just notify the client to reload the file
-        const relativePath = getRelativePath(scriptDir, filePath);
-        console.log(
-          `[${chalk.bold.blue(scriptName)}] File changed: ${relativePath}`
-        )
-        this.sendChange('otherFileChange', {
-          scriptName,
-          filePath: relativePath,
-        });
+    const watcher = this.watcher;
+    const updateHandler = async (filePath: string) => {
+      const relativePath = getRelativePath(scriptDir, filePath);
+      try {
+        const content = await readScriptText(filePath);
+        if (watcher !== this.watcher) return;
+        console.log(`[${chalk.bold.blue(scriptName)}] File changed: ${relativePath}`);
+        const change = { scriptName, filePath: relativePath };
+        if (content === undefined) this.sendChange('otherFileChange', change);
+        else this.sendChange('fileChange', { ...change, hash: md5(content) });
+      } catch (error) {
+        console.log(chalk.red(`Error reading file: ${error}`));
       }
     };
 
     const deleteHandler = (filePath: string) => {
+      if (watcher !== this.watcher) return;
       const relativePath = getRelativePath(scriptDir, filePath);
       this.sendChange('deleteFile', {
         scriptName,
@@ -171,13 +207,11 @@ export class Controller {
       .on('unlinkDir', deleteHandler)
       .on('error', error => console.log(chalk.bgRed(`Watcher error: ${error}`)))
       .on('ready', () => console.log(`[${chalk.bold.blue(scriptName)}] Watching files for changes`));
+    return this.watcher;
   }
 
-  handleSyncScriptFromClient = async (data: {
-    [globalDtsFileName]: string,
-    [scriptingDtsFileName]: string,
-    extraDtsFiles?: Record<string, string>,
-    scriptName: string
+  handleSyncScriptFromClient = async (data: ScriptSyncRequest & {
+    createOnly?: boolean,
     scriptFiles: Record<string, string>
   }, ack: (result: {
     error?: string
@@ -186,6 +220,7 @@ export class Controller {
 
     try {
       if (this.agentPauses) { ack({ error: 'A desktop run is active.' }); return; }
+      if (!validPackageName(data.scriptName)) throw new Error('Invalid script name.');
       await this.skillSync.stop();
       if (data.scriptName === this.scriptName) {
         ack({
@@ -196,22 +231,17 @@ export class Controller {
 
       if (this.scriptName != null) {
         console.log(`Received new script, closing previous watcher`);
-        this.watcher?.close();
+        this.startingWatcher?.abort();
+        await this.watcher?.close();
         this.watcher = null;
+        this.scriptName = null;
       }
 
-      await writeDtsFiles({
-        [globalDtsFileName]: data[globalDtsFileName],
-        [scriptingDtsFileName]: data[scriptingDtsFileName],
-        ...(data.extraDtsFiles ?? {}),
-      });
-
-      this.scriptName = data.scriptName;
+      await this.syncTypes(data);
 
       const scriptDir = getScriptPath(data.scriptName);
-
-      ensureDirectoryExistence(scriptDir);
-
+      if (data.createOnly) await fs.promises.mkdir(scriptDir);
+      else ensureDirectoryExistence(scriptDir);
       await Promise.all(
         Object.entries(data.scriptFiles).map(async ([filename, content]) => {
           if (isIgnoredPath(filename, this.config.ignore)) {
@@ -225,6 +255,8 @@ export class Controller {
 
       console.log(chalk.green(`${globalDtsFileName} and ${scriptingDtsFileName} and other script files saved.`));
 
+      if (!this.socket?.connected) return;
+      this.scriptName = data.scriptName;
       this.createWatcher(data.scriptName);
 
       ack({
@@ -236,7 +268,9 @@ export class Controller {
         // Open the entry file in the configured editor after a delay
         // to ensure the response is sent. Because the open file command
         // may suspend the response and cause the client to not receive the ack.
+        const activeWatcher = this.watcher;
         setTimeout(() => {
+          if (this.watcher !== activeWatcher) return;
           const entryFilePath = path.join(scriptDir, "index.tsx")
           openFileInEditor(entryFilePath, this.config);
         }, 1000);
@@ -251,11 +285,8 @@ export class Controller {
 
   }
 
-  handleSyncScriptFromServer = async (data: {
-    'global.d.ts': string,
-    'scripting.d.ts': string,
-    extraDtsFiles?: Record<string, string>,
-    scriptName: string,
+  handleSyncScriptFromServer = async (data: ScriptSyncRequest & {
+    watchBeforeRead?: boolean,
   }, ack: (result: {
     error?: string,
     scriptFiles?: Record<string, {
@@ -264,8 +295,10 @@ export class Controller {
     }>
     otherFiles?: string[]
   }) => void) => {
+    let initialWatcher: FSWatcher | undefined;
     try {
       if (this.agentPauses) { ack({ error: 'A desktop run is active.' }); return; }
+      if (!validPackageName(data.scriptName)) throw new Error('Invalid script name.');
       await this.skillSync.stop();
       if (this.scriptName === data.scriptName) {
         ack({
@@ -275,19 +308,17 @@ export class Controller {
       }
       if (this.scriptName != null) {
         console.log(`Received new script [${chalk.bold.blue(data.scriptName)}], closing previous watcher`);
-        this.watcher?.close();
+        this.startingWatcher?.abort();
+        await this.watcher?.close();
         this.watcher = null;
+        this.scriptName = null;
       }
 
-      await writeDtsFiles({
-        [globalDtsFileName]: data[globalDtsFileName],
-        [scriptingDtsFileName]: data[scriptingDtsFileName],
-        ...(data.extraDtsFiles ?? {}),
-      });
+      await this.syncTypes(data);
 
       const scriptDir = getScriptPath(data.scriptName);
 
-      if (!fs.existsSync(scriptDir)) {
+      if (!fs.existsSync(scriptDir) || !fs.lstatSync(scriptDir).isDirectory()) {
         ack({
           error: `Script directory ${scriptDir} does not exist`,
         });
@@ -315,16 +346,9 @@ export class Controller {
 
             // Classify by content: text files sync with hash, others as binary.
             if (file.isFile()) {
-              if (!isBinaryFile(filePath)) {
-                const content = await fs.promises.readFile(filePath, 'utf-8').catch((err) => {
-                  console.log(chalk.red(`Error reading file: ${err}`));
-                });
-                if (typeof content === "string") {
-                  scriptFiles[relativePath] = {
-                    hash: md5(content),
-                    content,
-                  };
-                }
+              const content = await readScriptText(filePath);
+              if (content !== undefined) {
+                scriptFiles[relativePath] = { hash: md5(content), content };
               } else {
                 otherFiles.push(relativePath);
               }
@@ -335,8 +359,21 @@ export class Controller {
         );
       };
 
+      if (!this.socket?.connected) throw new Error('Client disconnected.');
+      if (data.watchBeforeRead) {
+        this.scriptName = data.scriptName;
+        initialWatcher = this.createWatcher(data.scriptName, true);
+        const startup = this.startingWatcher = new AbortController();
+        try {
+          await once(initialWatcher, 'ready', { signal: startup.signal });
+        } finally {
+          if (this.startingWatcher === startup) this.startingWatcher = undefined;
+        }
+      }
       await readDir(scriptDir);
-
+      if (!this.socket?.connected || (initialWatcher && this.watcher !== initialWatcher)) {
+        throw new Error('Script synchronization stopped.');
+      }
       this.scriptName = data.scriptName;
 
       ack({
@@ -344,18 +381,25 @@ export class Controller {
         otherFiles: otherFiles.length > 0 ? otherFiles : undefined,
       });
 
-      this.createWatcher(data.scriptName);
+      if (!data.watchBeforeRead) this.createWatcher(data.scriptName);
 
       if (this.config.autoOpen) {
         // Open the entry file in the configured editor after a delay
         // to ensure the response is sent. Because the open file command
         // may suspend the response and cause the client to not receive the ack.
+        const activeWatcher = this.watcher;
         setTimeout(() => {
+          if (this.watcher !== activeWatcher) return;
           const entryFilePath = path.join(scriptDir, "index.tsx")
           openFileInEditor(entryFilePath, this.config);
         }, 1000);
       }
     } catch (e) {
+      if (initialWatcher && this.watcher === initialWatcher) {
+        this.watcher = null;
+        this.scriptName = null;
+        await initialWatcher.close();
+      }
       ack({
         error: `Failed to init and pull script files.\n${e}`,
       });
@@ -393,6 +437,7 @@ export class Controller {
   handleStopDebugScript = (data: string, ack: (result: boolean) => void) => {
     if (data === this.scriptName) {
       console.log(`[${chalk.bold.blue(this.scriptName)}] Stop debug script`);
+      this.startingWatcher?.abort();
       this.watcher?.close();
       this.watcher = null;
       this.scriptName = null;
@@ -418,7 +463,8 @@ export class Controller {
 
     const filePath = path.join(getScriptPath(data.scriptName), data.relativePath);
     try {
-      const content = await fs.promises.readFile(filePath, 'utf-8');
+      const content = await readScriptText(filePath);
+      if (content === undefined) throw new Error('File is no longer text.');
       ack({
         content,
       });
