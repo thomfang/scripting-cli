@@ -148,7 +148,8 @@ const putFileData = (req, res) => {
             return;
         }
         res.json({
-            success: true
+            success: true,
+            preserved: result.preserved
         });
     });
 };

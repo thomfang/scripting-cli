@@ -22,6 +22,7 @@ export declare class Controller {
     private catalogRevision;
     private declarations?;
     private startingWatcher?;
+    private uploads?;
     watcher: FSWatcher | null;
     scriptName: string | null;
     socket: Socket | null;
@@ -29,9 +30,12 @@ export declare class Controller {
     constructor(socket: Socket, config: ResolvedConfig);
     private sendScriptCatalog;
     private syncTypes;
+    private startWatching;
+    private writeFromApp;
     createWatcher(scriptName: string, ignoreInitial?: boolean): FSWatcher;
     handleSyncScriptFromClient: (data: ScriptSyncRequest & {
         createOnly?: boolean;
+        binaryFiles?: string[];
         scriptFiles: Record<string, string>;
     }, ack: (result: {
         error?: string;
@@ -70,6 +74,7 @@ export declare class Controller {
         data: Buffer;
     }, ack: (result: {
         error?: string;
+        preserved?: boolean;
         success?: boolean;
     }) => void) => Promise<void>;
     handleGetFilePath: (data: {

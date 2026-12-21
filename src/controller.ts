@@ -12,7 +12,7 @@ import { openFileInEditor } from './editors';
 import { ResolvedConfig } from './types';
 import { agentBroker } from './agent_broker';
 import { SkillSyncController } from './skill_sync';
-import { isAcknowledgedChange, validPackageName } from './agent_protocol';
+import { hash, isAcknowledgedChange, safeRelativePath, validPackageName } from './agent_protocol';
 
 interface ScriptSyncRequest {
   scriptName: string;
@@ -29,6 +29,14 @@ async function readScriptText(file: string): Promise<string | undefined> {
   const bytes = await fs.promises.readFile(file);
   return !bytes.includes(0) && isUtf8(bytes) ? bytes.toString('utf8') : undefined;
 }
+
+// A save or unlink can precede its watcher event, especially with atomic saves.
+function fileVersion(file: string) {
+  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat && String(stat.ino) + '/' + stat.ctimeNs + '/' + stat.mtimeNs + '/' + stat.size;
+}
+
+type PendingUpload = { version: string | undefined; edited?: boolean };
 
 export class Controller {
 
@@ -59,6 +67,7 @@ export class Controller {
   private catalogRevision = 0;
   private declarations?: Record<string, string>;
   private startingWatcher?: AbortController;
+  private uploads?: Map<string, PendingUpload | Promise<string>>;
   watcher: FSWatcher | null = null;
   scriptName: string | null = null;
   socket: Socket | null = null;
@@ -71,6 +80,7 @@ export class Controller {
       if (this.agentPauses) throw new Error('A desktop run is active.');
       this.startingWatcher?.abort();
       await this.watcher?.close(); this.watcher = null; this.scriptName = null; this.pendingAgentChanges.clear();
+      this.uploads = undefined;
     });
 
     agentBroker.register(socket, {
@@ -167,7 +177,34 @@ export class Controller {
     await writeDtsFiles(this.declarations);
   }
 
+  private async startWatching(scriptName: string) {
+    this.scriptName = scriptName;
+    const watcher = this.createWatcher(scriptName, true);
+    const startup = this.startingWatcher = new AbortController();
+    try {
+      await once(watcher, 'ready', { signal: startup.signal });
+      if (this.watcher !== watcher || !this.socket?.connected) throw new Error('Script synchronization stopped.');
+      return watcher;
+    } catch (error) {
+      if (this.watcher === watcher) {
+        this.watcher = null;
+        this.scriptName = null;
+        await watcher.close();
+      }
+      throw error;
+    } finally {
+      if (this.startingWatcher === startup) this.startingWatcher = undefined;
+    }
+  }
+
+  private async writeFromApp(file: string, data: string | Buffer) {
+    const writing = fs.promises.writeFile(file, data).then(() => hash(data));
+    this.uploads?.set(file, writing);
+    await writing;
+  }
+
   createWatcher(scriptName: string, ignoreInitial = false) {
+    this.uploads = undefined;
     const scriptDir = getScriptPath(scriptName)
     this.watcher = chokidar.watch(scriptDir, {
       ignored: (filePath: string) =>
@@ -178,8 +215,21 @@ export class Controller {
 
     const watcher = this.watcher;
     const updateHandler = async (filePath: string) => {
+      if (watcher !== this.watcher) return;
       const relativePath = getRelativePath(scriptDir, filePath);
+      const uploads = this.uploads;
+      const upload = uploads?.get(filePath);
+      if (upload && !(upload instanceof Promise)) upload.edited = true;
       try {
+        // A watcher can fire before writeFile finishes. Only suppress the
+        // uploaded bytes, never the next event unconditionally.
+        if (upload instanceof Promise) {
+          const expected = await upload;
+          const actual = hash(await fs.promises.readFile(filePath));
+          if (watcher !== this.watcher || uploads?.get(filePath) !== upload) return;
+          if (actual === expected) return;
+          uploads.delete(filePath);
+        }
         const content = await readScriptText(filePath);
         if (watcher !== this.watcher) return;
         console.log(`[${chalk.bold.blue(scriptName)}] File changed: ${relativePath}`);
@@ -194,6 +244,9 @@ export class Controller {
     const deleteHandler = (filePath: string) => {
       if (watcher !== this.watcher) return;
       const relativePath = getRelativePath(scriptDir, filePath);
+      const upload = this.uploads?.get(filePath);
+      if (upload instanceof Promise) this.uploads?.delete(filePath);
+      else if (upload) upload.edited = true;
       this.sendChange('deleteFile', {
         scriptName,
         filePath: relativePath,
@@ -212,12 +265,13 @@ export class Controller {
 
   handleSyncScriptFromClient = async (data: ScriptSyncRequest & {
     createOnly?: boolean,
+    binaryFiles?: string[],
     scriptFiles: Record<string, string>
   }, ack: (result: {
     error?: string
     success?: boolean
   }) => void) => {
-
+    let initialWatcher: FSWatcher | undefined;
     try {
       if (this.agentPauses) { ack({ error: 'A desktop run is active.' }); return; }
       if (!validPackageName(data.scriptName)) throw new Error('Invalid script name.');
@@ -242,6 +296,14 @@ export class Controller {
       const scriptDir = getScriptPath(data.scriptName);
       if (data.createOnly) await fs.promises.mkdir(scriptDir);
       else ensureDirectoryExistence(scriptDir);
+      if (!this.socket?.connected) return;
+      initialWatcher = await this.startWatching(data.scriptName);
+      this.uploads = new Map();
+      for (const file of data.binaryFiles ?? []) {
+        if (!safeRelativePath(file)) throw new Error('Invalid binary file path.');
+        const target = path.join(scriptDir, file);
+        this.uploads.set(target, { version: fileVersion(target) });
+      }
       await Promise.all(
         Object.entries(data.scriptFiles).map(async ([filename, content]) => {
           if (isIgnoredPath(filename, this.config.ignore)) {
@@ -249,15 +311,13 @@ export class Controller {
           }
           const filePath = path.join(scriptDir, filename);
           ensureDirectoryExistence(filePath);
-          await fs.promises.writeFile(filePath, content);
+          await this.writeFromApp(filePath, content);
         })
       );
 
       console.log(chalk.green(`${globalDtsFileName} and ${scriptingDtsFileName} and other script files saved.`));
 
-      if (!this.socket?.connected) return;
-      this.scriptName = data.scriptName;
-      this.createWatcher(data.scriptName);
+      if (this.watcher !== initialWatcher) throw new Error('Script synchronization stopped.');
 
       ack({
         success: true,
@@ -277,6 +337,12 @@ export class Controller {
       }
 
     } catch (e) {
+      if (initialWatcher && this.watcher === initialWatcher) {
+        this.watcher = null;
+        this.scriptName = null;
+        this.uploads = undefined;
+        await initialWatcher.close();
+      }
       console.log(chalk.red(`Error: ${e}`));
       ack({
         error: `Failed to init and sync script files.\n${e}`,
@@ -360,18 +426,9 @@ export class Controller {
       };
 
       if (!this.socket?.connected) throw new Error('Client disconnected.');
-      if (data.watchBeforeRead) {
-        this.scriptName = data.scriptName;
-        initialWatcher = this.createWatcher(data.scriptName, true);
-        const startup = this.startingWatcher = new AbortController();
-        try {
-          await once(initialWatcher, 'ready', { signal: startup.signal });
-        } finally {
-          if (this.startingWatcher === startup) this.startingWatcher = undefined;
-        }
-      }
+      initialWatcher = await this.startWatching(data.scriptName);
       await readDir(scriptDir);
-      if (!this.socket?.connected || (initialWatcher && this.watcher !== initialWatcher)) {
+      if (!this.socket?.connected || this.watcher !== initialWatcher) {
         throw new Error('Script synchronization stopped.');
       }
       this.scriptName = data.scriptName;
@@ -380,8 +437,6 @@ export class Controller {
         scriptFiles,
         otherFiles: otherFiles.length > 0 ? otherFiles : undefined,
       });
-
-      if (!data.watchBeforeRead) this.createWatcher(data.scriptName);
 
       if (this.config.autoOpen) {
         // Open the entry file in the configured editor after a delay
@@ -441,6 +496,7 @@ export class Controller {
       this.watcher?.close();
       this.watcher = null;
       this.scriptName = null;
+      this.uploads = undefined;
       ack(true);
     } else {
       ack(false);
@@ -481,6 +537,7 @@ export class Controller {
     data: Buffer
   }, ack: (result: {
     error?: string,
+    preserved?: boolean,
     success?: boolean
   }) => void) => {
     if (this.scriptName !== data.scriptName) {
@@ -511,8 +568,17 @@ export class Controller {
     }
 
     try {
+      // A user edited or deleted this file while earlier uploads were in flight.
+      const pending = this.uploads?.get(filePath);
+      if (pending && !(pending instanceof Promise) &&
+          (pending.edited || pending.version !== fileVersion(filePath))) {
+        this.uploads?.delete(filePath);
+        ack({ success: true, preserved: true });
+        return;
+      }
       ensureDirectoryExistence(filePath);
-      await fs.promises.writeFile(filePath, data.data);
+      if (this.uploads) await this.writeFromApp(filePath, data.data);
+      else await fs.promises.writeFile(filePath, data.data);
       console.log(
         `[${chalk.bold.blue(data.scriptName)}] File uploaded: ${data.relativePath}`
       );

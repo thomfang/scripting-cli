@@ -176,7 +176,8 @@ const putFileData: express.RequestHandler = (req, res) => {
       return;
     }
     res.json({
-      success: true
+      success: true,
+      preserved: result.preserved
     });
   })
 };
@@ -186,6 +187,7 @@ const syncScriptFromClient: express.RequestHandler = (req, res) => {
     socketId: string;
     scriptName: string;
     scriptFiles: Record<string, string>;
+    binaryFiles?: string[];
     'global.d.ts': string;
     'scripting.d.ts': string;
   };
